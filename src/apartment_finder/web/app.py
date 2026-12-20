@@ -1,5 +1,7 @@
 """Simple web viewer for apartment listings."""
 
+import gzip
+from functools import lru_cache
 import json
 import os
 import re
@@ -12,6 +14,7 @@ from pathlib import Path
 from flask import Flask, jsonify, send_from_directory, request
 import requests as http_requests
 
+from ..config import load_config
 from ..db import get_connection, init_db
 from ..homes import costs as home_costs
 from ..services.currency import CurrencyService
@@ -52,7 +55,7 @@ def load_seed_data(conn):
                         listing.get('url'),
                         listing.get('first_seen_at'),
                         listing.get('last_seen_at'),
-                        listing.get('sent_in_email', False)
+                        bool(listing.get('sent_in_email', False))
                     ))
 
                 conn.commit()
@@ -63,8 +66,10 @@ def load_seed_data(conn):
 
 
 def _init_app_db():
-    """Initialize DB schema and seed data if empty."""
+    """Load historical example listings only for explicit demo installations."""
     init_db()
+    if os.environ.get('LOAD_SEED_DATA') != '1':
+        return
 
     with get_connection() as conn:
         cur = conn.cursor()
@@ -81,47 +86,44 @@ def _init_app_db():
 ACTIVE_WINDOW_DAYS = 3
 
 
-def get_listings():
-    """Fetch all listings from the database."""
-    try:
-        with get_connection() as conn:
-            cur = conn.cursor()
-            cur.execute("""
-                SELECT
-                    source_id,
-                    source_name,
-                    city,
-                    title,
-                    price_usd,
-                    url,
-                    first_seen_at,
-                    last_seen_at,
-                    sent_in_email,
-                    latitude,
-                    longitude,
-                    thumbnail_url,
-                    description,
-                    neighborhood,
-                    bedrooms,
-                    bathrooms,
-                    size_sqm,
-                    amenities,
-                    posted_date,
-                    status,
-                    (status = 'active'
-                     AND last_seen_at > MAX(last_seen_at) OVER (PARTITION BY source_name)
-                                        - make_interval(days => %s)) AS active
-                FROM seen_listings
-                ORDER BY first_seen_at DESC
-            """, (ACTIVE_WINDOW_DAYS,))
-            rows = cur.fetchall()
+def get_listings(active_only=False):
+    """Filter after computing each source’s last sighting."""
+    with get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(f"""
+            SELECT * FROM (SELECT
+                source_id,
+                source_name,
+                city,
+                title,
+                price_usd,
+                url,
+                first_seen_at,
+                last_seen_at,
+                sent_in_email,
+                latitude,
+                longitude,
+                thumbnail_url,
+                description,
+                neighborhood,
+                bedrooms,
+                bathrooms,
+                size_sqm,
+                amenities,
+                posted_date,
+                status,
+                (status = 'active'
+                 AND last_seen_at > MAX(last_seen_at) OVER (PARTITION BY source_name)
+                                    - make_interval(days => %s)) AS active
+            FROM seen_listings) listings
+            {"WHERE active" if active_only else ""}
+            ORDER BY first_seen_at DESC, source_id
+        """, (ACTIVE_WINDOW_DAYS,))
+        rows = cur.fetchall()
 
-        if not rows:
-            return SAMPLE_LISTINGS
-        return [dict(row) for row in rows]
-    except Exception as e:
-        print(f"Database error: {e}")
+    if not rows:
         return SAMPLE_LISTINGS
+    return [dict(row) for row in rows]
 
 
 def get_listing(source_id):
@@ -164,6 +166,85 @@ def api_listings():
     return jsonify(listings)
 
 
+def _terms():
+    # Bound query work. Values are literal substrings, never SQL patterns.
+    return {key: [v.strip().lower()[:60] for v in request.args.getlist(key)
+                  if v.strip()][:6] for key in ('require', 'avoid', 'prefer')}
+
+
+def _search_order(terms, columns, conditions, params, order):
+    text = f"lower(concat_ws(' ', {columns}))"
+    for key, op in (('require', '> 0'), ('avoid', '= 0')):
+        for term in terms.get(key, []):
+            conditions.append(f"strpos({text}, %s) {op}")
+            params.append(term)
+    preferred = terms.get('prefer', [])
+    if preferred:
+        params.extend(preferred)
+        hits = ' + '.join([f"(strpos({text}, %s) > 0)::int"] * len(preferred))
+        order = f"({hits}) DESC, {order}"
+    return order
+
+
+@lru_cache(maxsize=1)
+def _preferred_areas():
+    config = Path(__file__).resolve().parents[3] / 'config' / 'config.yaml'
+    if not config.exists():
+        return ()
+    return tuple(load_config(str(config))['search'].get('preferred_neighborhoods', []))
+
+
+def _listing_features(row, compact=False):
+    body = ' '.join(row.get(k) or '' for k in ('amenities', 'description'))
+    return extract_features(row.get('title'), body, compact)
+
+
+_RENTAL_SYNONYMS = {
+    'balcony': ('altan', 'balkon'),
+    'dishwasher': ('opvaskemaskine', 'geschirrspüler'),
+    'elevator': ('lift', 'aufzug'),
+    'parking': ('parkering', 'stellplatz'),
+    'pets allowed': ('pets ok', 'pet friendly', 'pet-friendly', 'husdyr tilladt'),
+}
+
+
+def _mentions(text, term):
+    return any(word in text and not any(prefix + word in text
+               for prefix in ('no ', 'without ', 'ingen ', 'uden ', 'kein '))
+               for word in (term, *_RENTAL_SYNONYMS.get(term, ())))
+
+
+@app.route('/api/feed')
+def rental_feed():
+    """Compact cards, scored from full descriptions in one catalog pass."""
+    terms = _terms()
+    prefs = _get_preferences()
+    cards = []
+    cutoff = datetime.utcnow() - timedelta(days=7)
+    areas = _preferred_areas()
+    for row in get_listings(active_only=request.args.get('inactive') != '1'):
+        description = row.get('description') or ''
+        metadata = ' '.join(row.get(k) or '' for k in ('neighborhood', 'amenities'))
+        text = f"{row.get('title')} {metadata} {description} {row.get('city')}".lower()
+        if any(not _mentions(text, t) for t in terms['require']) or any(_mentions(text, t) for t in terms['avoid']):
+            continue
+        row['matches'] = [t for t in terms['prefer'] if _mentions(text, t)]
+        row['stale'] = not row.get('last_seen_at') or row['last_seen_at'] < cutoff
+        area = (row.get('neighborhood') or '').lower()
+        row['preferred_area'] = next((name for name in areas if name.lower() in area), None)
+        row['match'] = compute_score(row, _listing_features(row, compact=True), prefs, compact=True)
+        row['description'] = description.strip()[:150]
+        for key in ('sent_in_email', 'bathrooms', 'posted_date'):
+            row.pop(key, None)
+        cards.append(row)
+    response = jsonify(cards)
+    response.vary.add('Accept-Encoding')
+    if request.accept_encodings['gzip'] and response.content_length > 2048:
+        response.set_data(gzip.compress(response.get_data(), compresslevel=2))
+        response.headers['Content-Encoding'] = 'gzip'
+    return response
+
+
 @app.route('/cars')
 def cars_page():
     """Serve the car listings page."""
@@ -202,7 +283,7 @@ def _int_arg(name, minimum=0, maximum=None):
 def get_cars(city='Copenhagen', listing_type='buy', max_price=None, min_year=None,
              max_km=None, fuel=None, gearbox=None, seller_type=None,
              added_days=None, show_unavailable=False, sort='newest',
-             max_down=None, lease_kind=None, limit=CAR_PAGE_SIZE, offset=0):
+             max_down=None, lease_kind=None, limit=CAR_PAGE_SIZE, offset=0, terms=None):
     """Filtered, sorted page of car listings plus the total match count."""
     conditions, params = [], [CAR_ACTIVE_WINDOW_DAYS, city, listing_type]
     if not show_unavailable:
@@ -227,8 +308,10 @@ def get_cars(city='Copenhagen', listing_type='buy', max_price=None, min_year=Non
     if added_days is not None:
         conditions.append("added_at > (NOW() AT TIME ZONE 'UTC') - make_interval(days => %s)")
         params.append(added_days)
-    where = ('WHERE ' + ' AND '.join(conditions)) if conditions else ''
     order = CAR_SORTS.get(sort, CAR_SORTS['newest'])
+    order = _search_order(terms or {}, 'make, model, variant, location, fuel, gearbox, seller_type, lease_kind',
+                          conditions, params, order)
+    where = ('WHERE ' + ' AND '.join(conditions)) if conditions else ''
 
     with get_connection() as conn:
         cur = conn.cursor()
@@ -302,6 +385,7 @@ def api_cars():
             lease_kind=request.args.get('lease_kind') or None,
             limit=limit,
             offset=offset,
+            terms=_terms(),
         )
     except Exception as e:
         print(f"Database error: {e}")
@@ -340,20 +424,27 @@ _USD_RATE_TTL_SECONDS = 6 * 3600
 _usd_rate_cache = {'rate': None, 'at': 0.0}
 
 
+_rate_lock = threading.Lock()
+
+
+def _refresh_usd_rate():
+    try:
+        usd = CurrencyService().convert_to_usd(1_000_000, 'DKK')
+        if usd:
+            _usd_rate_cache.update(rate=usd / 1_000_000, at=time.time())
+    except Exception:
+        app.logger.exception("USD rate lookup failed")
+    finally:
+        _rate_lock.release()
+
+
 def _usd_per_dkk():
+    # Serve a cached estimate immediately, even during a cold start.
     now = time.time()
-    if _usd_rate_cache['rate'] is None or now - _usd_rate_cache['at'] > _USD_RATE_TTL_SECONDS:
-        rate = None
-        try:
-            # convert_to_usd rounds to cents, so convert a large amount
-            usd = CurrencyService().convert_to_usd(1_000_000, 'DKK')
-            rate = usd / 1_000_000 if usd else None
-        except Exception as e:
-            print(f"USD rate lookup failed: {e}")
-        if not rate:
-            rate = CurrencyService.FALLBACK_RATES['DKK_USD']
-        _usd_rate_cache.update(rate=float(rate), at=now)
-    return _usd_rate_cache['rate']
+    if now - _usd_rate_cache['at'] > _USD_RATE_TTL_SECONDS and _rate_lock.acquire(False):
+        _usd_rate_cache['at'] = now - _USD_RATE_TTL_SECONDS + 300  # retry failures in 5 min
+        threading.Thread(target=_refresh_usd_rate, daemon=True).start()
+    return _usd_rate_cache['rate'] or CurrencyService.FALLBACK_RATES['DKK_USD']
 
 
 def _home_money(row):
@@ -380,7 +471,7 @@ def _home_money(row):
 def get_homes(max_price=None, min_sqm=None, max_sqm=None, min_rooms=None,
               property_type=None, municipality=None, postcode=None,
               max_price_per_sqm=None, energy_label=None, added_days=None,
-              show_unavailable=False, sort='newest', limit=HOME_PAGE_SIZE, offset=0):
+              show_unavailable=False, sort='newest', limit=HOME_PAGE_SIZE, offset=0, terms=None):
     """Filtered, sorted page of homes for sale plus the total match count."""
     conditions, params = [], [HOME_ACTIVE_WINDOW_DAYS]
     if not show_unavailable:
@@ -401,8 +492,10 @@ def get_homes(max_price=None, min_sqm=None, max_sqm=None, min_rooms=None,
     if added_days is not None:
         conditions.append("added_at > (NOW() AT TIME ZONE 'UTC') - make_interval(days => %s)")
         params.append(added_days)
-    where = ('WHERE ' + ' AND '.join(conditions)) if conditions else ''
     order = HOME_SORTS.get(sort, HOME_SORTS['newest'])
+    order = _search_order(terms or {}, 'address, city, municipality, postcode, property_type, headline',
+                          conditions, params, order)
+    where = ('WHERE ' + ' AND '.join(conditions)) if conditions else ''
 
     with get_connection() as conn:
         cur = conn.cursor()
@@ -490,6 +583,7 @@ def api_homes():
             sort=request.args.get('sort', 'newest'),
             limit=limit,
             offset=offset,
+            terms=_terms(),
         )
     except Exception as e:
         print(f"Database error: {e}")
@@ -845,7 +939,7 @@ def api_listing_geocode(source_id):
             'source': 'geocoded',
         })
 
-    # Geocoding failed — return nulls (frontend falls back to city center)
+    # No reliable location available
     return jsonify({
         'latitude': None,
         'longitude': None,
@@ -911,30 +1005,31 @@ POSITIVE_VIBES = [
 RED_FLAGS = ['basement', 'no windows', 'windowless', 'sublet only', 'temporary']
 
 
-def extract_features(title, description):
+@lru_cache(maxsize=4096)
+def extract_features(title, description, compact=False):
     """Parse title + description text and return a dict of detected features."""
     text = f"{title or ''} {description or ''}".lower()
 
-    # Bedrooms
-    bedrooms = None
-    if 'studio' in text:
-        bedrooms = 0
-    else:
-        m = re.search(r'(\d+)\s*(?:bed|bedroom|br|bd)\b', text)
+    # Only the detail page uses dimensions from free text.
+    bedrooms = bathrooms = sqft = None
+    if not compact:
+        # Bedrooms
+        if 'studio' in text:
+            bedrooms = 0
+        else:
+            m = re.search(r'(\d+)\s*(?:bed|bedroom|br|bd)\b', text)
+            if m:
+                bedrooms = int(m.group(1))
+
+        # Bathrooms
+        m = re.search(r'(\d+)\s*(?:bath|ba)\b', text)
         if m:
-            bedrooms = int(m.group(1))
+            bathrooms = int(m.group(1))
 
-    # Bathrooms
-    bathrooms = None
-    m = re.search(r'(\d+)\s*(?:bath|ba)\b', text)
-    if m:
-        bathrooms = int(m.group(1))
-
-    # Square footage
-    sqft = None
-    m = re.search(r'(\d[\d,]*)\s*(?:sq\.?\s*ft|sf|sqft)\b', text)
-    if m:
-        sqft = int(m.group(1).replace(',', ''))
+        # Square footage
+        m = re.search(r'(\d[\d,]*)\s*(?:sq\.?\s*ft|sf|sqft)\b', text)
+        if m:
+            sqft = int(m.group(1).replace(',', ''))
 
     # Boolean features via keyword search
     def has_keyword(*keywords):
@@ -944,16 +1039,19 @@ def extract_features(title, description):
         'bedrooms': bedrooms,
         'bathrooms': bathrooms,
         'sqft': sqft,
-        'has_laundry': has_keyword('laundry', 'washer', 'dryer', 'w/d'),
-        'has_dishwasher': has_keyword('dishwasher', 'dish washer'),
-        'has_outdoor': has_keyword('balcony', 'outdoor', 'terrace', 'patio', 'roof', 'garden', 'yard', 'deck'),
+        'has_laundry': (has_keyword('laundry', 'dryer', 'w/d') or 'vaskemaskine' in text.replace('opvaskemaskine', '')
+                        or 'washer' in text.replace('dishwasher', '').replace('dish washer', '')),
+        'has_dishwasher': has_keyword('dishwasher', 'dish washer', 'opvaskemaskine'),
+        'has_outdoor': has_keyword('balcony', 'altan', 'terrasse', 'outdoor', 'terrace', 'patio', 'roof', 'garden', 'yard', 'deck'),
         'has_doorman': has_keyword('doorman', 'concierge'),
         'has_elevator': has_keyword('elevator', 'lift'),
         'has_gym': has_keyword('gym', 'fitness center', 'fitness centre'),
         'has_parking': has_keyword('parking', 'garage'),
-        'is_furnished': has_keyword('furnished'),
+        'is_furnished': 'furnished' in text and not has_keyword('unfurnished', 'not furnished'),
         'no_broker_fee': has_keyword('no fee', 'no broker', 'owner direct', 'no commission'),
-        'pets_allowed': has_keyword('pet', 'cat friendly', 'dog friendly', 'pets ok', 'pets allowed'),
+        'pets_allowed': (has_keyword('pet friendly', 'pet-friendly', 'cat friendly', 'dog friendly',
+                                     'pets ok', 'pets allowed', 'husdyr tilladt')
+                         and not has_keyword('no pets', 'no pet ', 'ingen husdyr')),
         'positive_vibes': [w for w in POSITIVE_VIBES if w in text],
         'red_flags': [w for w in RED_FLAGS if w in text],
     }
@@ -977,7 +1075,7 @@ def _get_preferences():
             cur = conn.cursor()
             cur.execute("""
                 SELECT r.listing_id, r.author, r.rating,
-                       l.title, l.price_usd, l.city, l.description
+                       l.title, l.price_usd, l.city, l.description, l.amenities
                 FROM ratings r
                 JOIN seen_listings l ON r.listing_id = l.source_id
             """)
@@ -985,11 +1083,10 @@ def _get_preferences():
     except Exception:
         rows = []
 
-    if len(rows) < 3:
+    if not rows:
         return {'has_data': False}
 
     happy_prices = []
-    sad_prices = []
     city_scores = {}
     feature_happy = {}
     feature_sad = {}
@@ -998,7 +1095,7 @@ def _get_preferences():
         rating = row['rating']
         price = row.get('price_usd')
         city = row.get('city', '')
-        features = extract_features(row.get('title', ''), row.get('description', ''))
+        features = _listing_features(row, compact=True)
 
         if rating == 'happy':
             if price:
@@ -1008,8 +1105,6 @@ def _get_preferences():
                 if isinstance(v, bool) and v:
                     feature_happy[k] = feature_happy.get(k, 0) + 1
         elif rating == 'sad':
-            if price:
-                sad_prices.append(price)
             city_scores[city] = city_scores.get(city, 0) - 1
             for k, v in features.items():
                 if isinstance(v, bool) and v:
@@ -1030,10 +1125,11 @@ def _get_preferences():
         'ideal_price': ideal_price,
         'city_scores': city_scores,
         'boosted_features': boosted_features,
+        'avoided_features': [k for k in feature_sad if feature_sad[k] > feature_happy.get(k, 0)],
     }
 
 
-def compute_score(listing, features, preferences):
+def compute_score(listing, features, preferences, compact=False):
     """Compute a 0-100 match score for a listing."""
     city = listing.get('city', '')
     price = listing.get('price_usd')
@@ -1091,11 +1187,12 @@ def compute_score(listing, features, preferences):
     if preferences.get('has_data'):
         boosted = preferences.get('boosted_features', [])
         pref_hits = sum(1 for f in boosted if features.get(f))
-        pref_score = min(10, pref_hits * 3)
+        misses = sum(1 for f in preferences.get('avoided_features', []) if features.get(f))
+        pref_score = max(-10, min(10, (pref_hits - misses) * 3))
         # City preference bonus
         city_pref = preferences.get('city_scores', {}).get(city, 0)
-        if city_pref > 0:
-            pref_score = min(10, pref_score + 2)
+        if city_pref:
+            pref_score = max(-10, min(10, pref_score + (2 if city_pref > 0 else -2)))
 
     total = round(city_fit + price_score + feature_score + vibe_score + pref_score)
     total = max(0, min(100, total))
@@ -1112,11 +1209,14 @@ def compute_score(listing, features, preferences):
     else:
         label = 'Poor Match'
 
+    if compact:
+        return {'score': total, 'label': label}
+
     # Pros / Cons
     pros = []
     cons = []
     if features.get('has_laundry'):
-        pros.append('In-unit laundry')
+        pros.append('Laundry mentioned')
     if features.get('has_outdoor'):
         pros.append('Outdoor space')
     if features.get('no_broker_fee'):
@@ -1153,7 +1253,7 @@ def compute_score(listing, features, preferences):
     if features.get('bedrooms') == 0:
         beds_str = 'studio'
     vibe_adj = vibes[0].capitalize() if vibes else 'Nice'
-    price_adj = 'fair' if price_score >= 18 else ('great' if price_score >= 22 else 'high')
+    price_adj = 'great' if price_score >= 22 else ('fair' if price_score >= 18 else 'high')
     city_short = city_key or city or 'Unknown'
     top_feats = ', '.join(pros[:2]) if pros else 'basic amenities'
     summary = f"{vibe_adj} {beds_str} in {city_short} at a {price_adj} price. Has {top_feats}."
@@ -1310,7 +1410,7 @@ def api_listing_score(source_id):
     if not listing:
         return jsonify({'error': 'Listing not found'}), 404
 
-    features = extract_features(listing.get('title', ''), listing.get('description', ''))
+    features = _listing_features(listing)
     preferences = _get_preferences()
     result = compute_score(listing, features, preferences)
     return jsonify(result)
@@ -1323,7 +1423,7 @@ def api_bulk_scores():
     preferences = _get_preferences()
     scores = {}
     for listing in listings:
-        features = extract_features(listing.get('title', ''), listing.get('description', ''))
+        features = _listing_features(listing)
         result = compute_score(listing, features, preferences)
         scores[listing['source_id']] = {
             'score': result['score'],
@@ -1648,7 +1748,6 @@ with app.app_context():
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
-    _init_app_db()
     print(f"Starting server at http://0.0.0.0:{port}")
     # Debug mode serves Werkzeug's interactive debugger on errors: never in
     # production (the Replit deployment runs this module directly)

@@ -1,5 +1,6 @@
 """Lejebolig.dk adapter for Copenhagen apartment listings."""
 
+import hashlib
 import logging
 import re
 from datetime import datetime
@@ -110,7 +111,7 @@ class LejeboligAdapter(BaseAdapter):
             listing_id = link.get("id", "").replace("lease-", "")
             if not listing_id:
                 id_match = re.search(r"/lejebolig/(\d+)/", href)
-                listing_id = id_match.group(1) if id_match else str(hash(url))[-8:]
+                listing_id = id_match.group(1) if id_match else hashlib.sha256(url.encode()).hexdigest()[:16]
 
             # Extract title from h2
             title_elem = link.select_one("h2, .lease-description h2")
@@ -130,9 +131,9 @@ class LejeboligAdapter(BaseAdapter):
             if price_elem:
                 price_text = price_elem.get_text(strip=True)
                 # Parse "8,985,-" format
-                price_match = re.search(r"([\d,]+)", price_text)
+                price_match = re.search(r"(\d+(?:[., ]\d{3})*)", price_text)
                 if price_match:
-                    price_str = price_match.group(1).replace(",", "")
+                    price_str = re.sub(r"\D", "", price_match.group(1))
                     price_dkk = float(price_str)
 
             # Convert to USD

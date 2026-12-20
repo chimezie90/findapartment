@@ -112,3 +112,55 @@ def test_get_listings_active_flag_is_relative_to_source():
         "fresh": True, "stale": False, "gone": False,
         "dead_src_old": True, "dead_src_older": False,
     }
+
+
+def test_feed_uses_full_text_but_returns_compact_active_cards():
+    from apartment_finder.web.app import app
+
+    DeduplicationService().filter_new_listings([_apt("fresh"), _apt("gone")])
+    _set("gone", status="gone")
+    _set("fresh", description="a" * 250 + " private balcony", neighborhood="Østerbro")
+    client = app.test_client()
+    cards = client.get("/api/feed?prefer=balcony&require=Østerbro").get_json()
+    assert len(cards) == 1
+    assert cards[0]["matches"] == ["balcony"]
+    assert len(cards[0]["description"]) == 150
+    assert cards[0]["match"]["score"] >= 0
+    assert len(client.get("/api/feed").get_json()) == 1
+    assert len(client.get("/api/feed?inactive=1").get_json()) == 2
+    assert client.get("/api/feed?avoid=balcony").get_json() == []
+
+
+def test_feed_recognizes_danish_amenities_and_flags_old_sources():
+    from apartment_finder.web.app import app
+
+    DeduplicationService().filter_new_listings([_apt("with"), _apt("without")])
+    old = datetime.utcnow() - timedelta(days=14)
+    _set("with", description="Med altan og opvaskemaskine", last_seen_at=old)
+    _set("without", description="Uden altan", last_seen_at=old)
+    cards = app.test_client().get("/api/feed?require=balcony&prefer=dishwasher").get_json()
+    assert [card["source_id"] for card in cards] == ["with"]
+    assert cards[0]["matches"] == ["dishwasher"]
+    assert cards[0]["stale"] is True
+
+
+def test_catalog_widens_copenhagen_only_for_non_email_runs():
+    from apartment_finder.config import load_config
+
+    finder = ApartmentFinder.__new__(ApartmentFinder)
+    finder.config = load_config()
+    finder.currency_service = MagicMock()
+    finder.currency_service.convert_from_usd.side_effect = lambda value, currency: value * 7
+    finder.dedup_service = MagicMock()
+    finder.scoring_service = MagicMock()
+    city = finder.config["cities"]["copenhagen"]
+    with patch("apartment_finder.main.get_adapter") as factory:
+        adapter = factory.return_value
+        adapter.fetch_listings.return_value = []
+        finder._process_city("copenhagen", city, "boligportal", catalog=True)
+        catalog = adapter.fetch_listings.call_args.args[0]
+        finder._process_city("copenhagen", city, "boligportal")
+        digest = adapter.fetch_listings.call_args.args[0]
+    assert catalog.min_price_local < digest.min_price_local
+    assert catalog.max_bedrooms > digest.max_bedrooms
+    assert catalog.max_price_local == digest.max_price_local

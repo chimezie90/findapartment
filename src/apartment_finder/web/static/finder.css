@@ -1,0 +1,26 @@
+#finder {
+    padding: 16px;
+    background: white;
+    border-radius: 10px;
+    margin-bottom: 16px;
+    border: 1px solid #d5e4e6;
+}
+#finder label { font-weight: 650; color: #233d50; }
+#finder section, #finder div { display: flex; gap: 8px; margin-top: 8px; }
+#finder div { flex-wrap: wrap; }
+#finder div:empty { display: none; }
+#finder input {
+    flex: 1; min-width: 0; border: 1px solid #adbec6; padding: 10px;
+    border-radius: 6px; font-size: 16px;
+}
+#finder button {
+    border: 0; background: #11675f; color: white; font: inherit;
+    padding: 8px 16px; border-radius: 6px; cursor: pointer;
+}
+#finder output { display: block; color: #506474; margin-top: 8px; font-size: .88rem; }
+#finder div button {
+    background: #e4f4f0; color: #164b45; font-size: .88rem;
+    border-radius: 20px; padding: 6px 12px; overflow-wrap: anywhere;
+}
+#finder button:hover { filter: brightness(.92); }
+.why { color: #11675f; font-size: .88rem; font-weight: 600; }

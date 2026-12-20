@@ -114,6 +114,7 @@
             .home-thumb { flex-basis: 84px; width: 84px; height: 64px; }
         }
     </style>
+    <link rel="stylesheet" href="/static/finder.css">
 </head>
 <body>
     <header>
@@ -129,6 +130,16 @@
     </header>
 
     <div class="container">
+        <form id="finder">
+            <label for="requestText">What are you looking for?</label>
+            <section>
+                <input id="requestText" autocomplete="off" maxlength="400" required aria-describedby="finderReply">
+                <button>Apply</button>
+            </section>
+            <output id="finderReply" aria-live="polite"></output>
+            <div></div>
+        </form>
+
         <details class="about" id="about">
             <summary>How the monthly estimate works</summary>
             <p>Every monthly figure is an <b>estimate</b> for one buyer, for year 1. It assumes:</p>
@@ -237,6 +248,7 @@
         <button type="button" class="load-more" id="loadMore" hidden>Load more</button>
     </div>
 
+    <script src="/static/finder.js"></script>
     <script>
         const PAGE_SIZE = 40;
         const SQFT_PER_SQM = 10.7639;
@@ -286,6 +298,7 @@
             const postcode = $('postcode').value.trim();
             if (/^\d{4}$/.test(postcode)) params.set('postcode', postcode);
             if ($('showUnavailable').checked) params.set('show_unavailable', '1');
+            finder.query(params);
             return params.toString();
         }
 
@@ -352,6 +365,7 @@
                 <div class="home-body">
                     <div class="home-title">${tags}<a href="${url}" target="_blank" rel="noopener noreferrer">${escapeHtml(title)}</a></div>
                     <div class="home-place">${escapeHtml(place)}${home.added_at ? ' · ' + timeAgo(home.added_at) : ''}</div>
+                    <div class="why">${escapeHtml(finder.reason(home.address, home.city, home.municipality, home.postcode, home.property_type, home.headline))}</div>
                     <div class="home-spec">${escapeHtml(spec)}</div>
                     <div class="home-price">${money(home.price_dkk)}${was}</div>
                     ${ppsqmLine(home)}
@@ -430,6 +444,7 @@
             $(id).addEventListener('input', () => onFilterChange(400)));
         $('loadMore').addEventListener('click', () => loadHomes(true));
 
+        const finder = mountFinder('home', () => loadHomes(false));
         loadHomes(false);
     </script>
 </body>

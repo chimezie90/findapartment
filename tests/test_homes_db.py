@@ -431,3 +431,10 @@ def test_fetch_homes_endpoint_starts_job_and_throttles(client):
     assert last["ok"] is True
     assert last["summary"] == ["Stored 4380 home listings (12 new, 0 skipped)",
                                "Homes run: 4380 listings, 412 requests"]
+
+
+def test_home_keyword_ranking(service, client):
+    _seed(service)
+    data = client.get("/api/homes?avoid=villa&prefer=Frederiksberg&limit=1&sort=price-asc").get_json()
+    assert data["total"] == 3
+    assert data["homes"][0]["source_id"] == "frb_flat"

@@ -4,8 +4,6 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Apartment Finder</title>
-    <!-- Leaflet CSS -->
-    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <style>
         * {
             box-sizing: border-box;
@@ -167,11 +165,12 @@
         }
 
         #mapContainer.active {
-            display: block;
+            display: flex;
+            flex-direction: column;
         }
 
         #map {
-            height: 100%;
+            flex: 1;
             width: 100%;
         }
 
@@ -595,6 +594,7 @@
             min-width: 120px;
         }
     </style>
+    <link rel="stylesheet" href="/static/finder.css">
 </head>
 <body>
     <header>
@@ -610,6 +610,16 @@
     </header>
 
     <div class="container">
+        <form id="finder">
+            <label for="requestText">What are you looking for?</label>
+            <section>
+                <input id="requestText" autocomplete="off" maxlength="400" required aria-describedby="finderReply">
+                <button>Apply</button>
+            </section>
+            <output id="finderReply" aria-live="polite"></output>
+            <div></div>
+        </form>
+
         <div class="demo-banner visible" id="demoBanner">
             <p>Fetch New Listings</p>
             <div class="fetch-controls">
@@ -646,8 +656,8 @@
             <div class="control-group">
                 <label>Sort by</label>
                 <select id="sortBy">
-                    <option value="date-desc" selected>Newest First</option>
-                    <option value="score-desc">Best Match</option>
+                    <option value="date-desc">Newest First</option>
+                    <option value="score-desc" selected>Best Match</option>
                     <option value="date-asc">Oldest First</option>
                     <option value="price-asc">Price: Low to High</option>
                     <option value="price-desc">Price: High to Low</option>
@@ -722,48 +732,51 @@
         </div>
 
         <div id="mapContainer">
+            <p>Only listings with coordinates appear here. Locations may be approximate.</p>
             <div id="map"></div>
         </div>
     </div>
 
-    <!-- Leaflet JS -->
-    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="/static/finder.js"></script>
     <script>
         let allListings = [];
         let listingScores = {};
         let map = null;
         let markers = [];
         let currentView = 'list';
-        let isDemo = false;
-
-        // City center coordinates for fallback positioning
-        const cityCenters = {
-            'New York City': { lat: 40.7128, lng: -74.0060 },
-            'NYC': { lat: 40.7128, lng: -74.0060 },
-            'Los Angeles': { lat: 34.0522, lng: -118.2437 },
-            'Dubai': { lat: 25.2048, lng: 55.2708 },
-            'Lisbon': { lat: 38.7223, lng: -9.1393 },
-            'Copenhagen': { lat: 55.6761, lng: 12.5683 },
-            'Berlin': { lat: 52.5200, lng: 13.4050 },
-            'Bali': { lat: -8.4095, lng: 115.1889 }
-        };
+        let feedRequest = 0;
 
         const ratingEmoji = { happy: '😊', neutral: '😐', sad: '😢' };
 
         async function fetchListings() {
+            const id = ++feedRequest;
+            const params = new URLSearchParams();
+            finder.query(params);
+            if (document.getElementById('showInactive').checked) params.set('inactive', '1');
             try {
-                const response = await fetch('/api/listings');
-                allListings = await response.json();
+                const response = await fetch('/api/feed?' + params);
+                if (!response.ok) throw new Error('Try again in a moment.');
+                const rows = await response.json();
+                if (id !== feedRequest) return;
+                allListings = rows;
+                listingScores = Object.fromEntries(rows.map(row => [row.source_id, row.match]));
                 populateFilters();
+                finder.apply();
+                const city = document.getElementById('cityFilter').value;
+                const target = Array.from(document.getElementById('fetchCity').options)
+                    .find(option => option.text === city || (city === 'New York City' && option.value === 'nyc'));
+                if (target) {
+                    target.selected = true;
+                    updateSourceOptions();
+                }
                 renderListings();
                 updateStats();
-                checkDemoMode();
-                loadRatedListings();
-                loadScores();
+                loadRatedListings(id);
                 if (currentView === 'map') {
                     renderMap();
                 }
             } catch (error) {
+                if (id !== feedRequest) return;
                 console.error('Error fetching listings:', error);
                 document.getElementById('listingsContainer').innerHTML = `
                     <div class="empty-state">
@@ -774,10 +787,13 @@
             }
         }
 
-        async function loadRatedListings() {
+        async function loadRatedListings(id) {
             try {
                 const response = await fetch('/api/ratings');
-                const rated = await response.json();
+                const ratings = await response.json();
+                if (id !== feedRequest) return;
+                const visible = new Set(allListings.map(row => row.source_id));
+                const rated = ratings.filter(row => visible.has(row.source_id));
                 const container = document.getElementById('ourPicks');
                 const grid = document.getElementById('picksGrid');
 
@@ -813,17 +829,6 @@
                 }).join('');
             } catch (error) {
                 console.error('Error loading rated listings:', error);
-            }
-        }
-
-        async function checkDemoMode() {
-            // Fetch controls are now always visible
-            try {
-                const response = await fetch('/api/stats');
-                const stats = await response.json();
-                isDemo = stats.is_demo || false;
-            } catch (error) {
-                console.error('Error checking demo mode:', error);
             }
         }
 
@@ -894,18 +899,6 @@
                 alert('Error: ' + error.message);
                 btn.textContent = 'Fetch New Listings';
                 btn.disabled = false;
-            }
-        }
-
-        async function loadScores() {
-            try {
-                const response = await fetch('/api/scores');
-                listingScores = await response.json();
-                // Re-render to show scores
-                renderListings();
-                loadRatedListings();
-            } catch (error) {
-                console.error('Error loading scores:', error);
             }
         }
 
@@ -995,7 +988,7 @@
                 if (!showInactive && !isActive(listing)) return false;
                 if (cityFilter && listing.city !== cityFilter) return false;
                 if (sourceFilter && listing.source_name !== sourceFilter) return false;
-                if (searchTerm && !listing.title?.toLowerCase().includes(searchTerm)) return false;
+                if (searchTerm && ![listing.title, listing.neighborhood, listing.amenities, listing.description].join(' ').toLowerCase().includes(searchTerm)) return false;
                 if (addedDays && !(listing.first_seen_at && daysSince(listing.first_seen_at) <= addedDays)) return false;
                 if (minRooms && !(listing.bedrooms >= minRooms)) return false;
                 if (maxPrice && !(listing.price_usd && listing.price_usd <= maxPrice)) return false;
@@ -1006,8 +999,15 @@
 
             // Sort
             filtered.sort((a, b) => {
+                if (sortBy === 'score-desc') {
+                    if (a.active !== b.active) return a.active ? -1 : 1;
+                    if (a.stale !== b.stale) return a.stale ? 1 : -1;
+                }
+                const preference = b.matches.length - a.matches.length;
+                if (preference) return preference;
                 switch (sortBy) {
                     case 'score-desc':
+                        if (!!a.preferred_area !== !!b.preferred_area) return a.preferred_area ? -1 : 1;
                         return ((listingScores[b.source_id]?.score) || 0) - ((listingScores[a.source_id]?.score) || 0);
                     case 'date-desc':
                         return new Date(b.first_seen_at) - new Date(a.first_seen_at);
@@ -1059,29 +1059,6 @@
                 return { lat: listing.latitude, lng: listing.longitude };
             }
 
-            // Fallback to city center with small random offset
-            const city = listing.city || '';
-            let center = cityCenters[city];
-
-            // Try partial match
-            if (!center) {
-                for (const [key, coords] of Object.entries(cityCenters)) {
-                    if (city.includes(key) || key.includes(city)) {
-                        center = coords;
-                        break;
-                    }
-                }
-            }
-
-            if (center) {
-                // Add small random offset so markers don't stack
-                const offset = 0.01;
-                return {
-                    lat: center.lat + (Math.random() - 0.5) * offset,
-                    lng: center.lng + (Math.random() - 0.5) * offset
-                };
-            }
-
             return null;
         }
 
@@ -1096,7 +1073,7 @@
             return '';
         }
 
-        function renderListings() {
+        function renderListings(limit = 40) {
             const filtered = getFilteredListings();
             const container = document.getElementById('listingsContainer');
 
@@ -1110,7 +1087,7 @@
                 return;
             }
 
-            container.innerHTML = filtered.map(listing => {
+            container.innerHTML = filtered.slice(0, limit).map(listing => {
                 const sd = listingScores[listing.source_id];
                 const scoreHtml = sd
                     ? `<div class="listing-score">
@@ -1127,7 +1104,7 @@
                 <div class="listing ${isActive(listing) ? '' : 'inactive'}" onclick="window.location='/listing?id=${encodeURIComponent(listing.source_id)}'" style="cursor:pointer">
                     <div class="listing-thumbnail">
                         ${listing.thumbnail_url
-                            ? `<img src="${escapeHtml(listing.thumbnail_url)}" alt="Listing photo" onerror="this.parentElement.innerHTML='<span class=\\'placeholder\\'>🏠</span>'">`
+                            ? `<img loading="lazy" decoding="async" src="${escapeHtml(listing.thumbnail_url)}" alt="Listing photo" onerror="this.parentElement.innerHTML='<span class=\\'placeholder\\'>🏠</span>'">`
                             : '<span class="placeholder">🏠</span>'
                         }
                     </div>
@@ -1135,11 +1112,14 @@
                         <div class="listing-title">
                             ${escapeHtml(listing.title || 'Untitled')}
                         </div>
+                        ${listing.matches.length ? `<div class="why">Matches ${escapeHtml(listing.matches.join(', '))}</div>` : ''}
                         ${getListingSummary(listing)}
                         <div class="listing-meta">
                             <span class="tag ${getCityClass(listing.city)}">${escapeHtml(listing.city || 'Unknown')}</span>
                             <span class="tag ${getSourceClass(listing.source_name)}">${escapeHtml(listing.source_name || 'Unknown')}</span>
                             ${inactiveTag(listing)}
+                            ${listing.stale && isActive(listing) ? '<span class="tag tag-gone">Unverified for over a week</span>' : ''}
+                            ${listing.preferred_area ? `<span class="why">Preferred area · ${escapeHtml(listing.preferred_area)}</span>` : ''}
                             ${isActive(listing) && isNew ? '<span class="tag tag-new">New</span>' : ''}
                             ${facts ? `<span>${facts}</span>` : ''}
                             <span>Added ${formatDate(listing.first_seen_at)}</span>
@@ -1152,6 +1132,13 @@
                 </div>
                 `;
             }).join('');
+            if (filtered.length > limit) {
+                const more = document.createElement('button');
+                more.className = 'fetch-btn';
+                more.textContent = 'Show more · ' + (filtered.length - limit) + ' remaining';
+                more.onclick = () => renderListings(limit + 40);
+                container.append(more);
+            }
         }
 
         function initMap() {
@@ -1234,7 +1221,30 @@
             return div.innerHTML;
         }
 
-        function switchView(view) {
+        async function switchView(view) {
+            if (view === 'map' && !window.L) {
+                const button = document.getElementById('mapViewBtn');
+                button.disabled = true;
+                try {
+                    const base = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet';
+                    const css = document.createElement('link');
+                    css.rel = 'stylesheet';
+                    css.href = base + '.css';
+                    document.head.append(css);
+                    await new Promise((resolve, reject) => {
+                        const script = document.createElement('script');
+                        script.onload = resolve;
+                        script.onerror = reject;
+                        script.src = base + '.js';
+                        document.head.append(script);
+                    });
+                } catch {
+                    alert('Map unavailable. Please try again later.');
+                    return;
+                } finally {
+                    button.disabled = false;
+                }
+            }
             currentView = view;
             const listContainer = document.getElementById('listingsContainer');
             const mapContainer = document.getElementById('mapContainer');
@@ -1279,7 +1289,7 @@
             if (currentView === 'map') renderMap();
         });
 
-        ['addedFilter', 'roomsFilter', 'amenityFilter', 'showInactive'].forEach(id => {
+        ['addedFilter', 'roomsFilter', 'amenityFilter'].forEach(id => {
             document.getElementById(id).addEventListener('change', () => {
                 renderListings();
                 updateStats();
@@ -1297,6 +1307,8 @@
         document.getElementById('listViewBtn').addEventListener('click', () => switchView('list'));
         document.getElementById('mapViewBtn').addEventListener('click', () => switchView('map'));
 
+        document.getElementById('showInactive').addEventListener('change', fetchListings);
+        const finder = mountFinder('rent', fetchListings);
         // Initial load
         fetchListings();
     </script>

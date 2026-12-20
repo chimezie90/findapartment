@@ -482,3 +482,12 @@ def test_failed_long_cooldown_run_cannot_be_restarted_at_once(client):
         # Failure frees the slot after 30 min, not immediately
         assert client.post("/api/fetch-homes").status_code == 429
 
+
+
+def test_car_keywords_apply_before_pagination(service, client):
+    service.upsert_listings([_car("a"), _car("b", make="Volvo", price_local=90000),
+                             _car("c", make="Volvo", fuel="Diesel")])
+    data = client.get("/api/cars?avoid=diesel&require=manual&prefer=volvo&sort=price-asc&limit=1").get_json()
+    assert data["total"] == 2
+    assert data["cars"][0]["source_id"] == "b"
+    assert client.get("/api/cars?require=%25").get_json()["total"] == 0

@@ -81,7 +81,7 @@ class ApartmentFinder:
             logger.info(f"Processing city: {display_name}")
 
             try:
-                apartments = self._process_city(city_key, city_config, only_source)
+                apartments = self._process_city(city_key, city_config, only_source, catalog=skip_email)
                 results_by_city[display_name] = apartments
             except Exception as e:
                 logger.error(f"Failed to process {city_key}: {e}")
@@ -130,7 +130,8 @@ class ApartmentFinder:
             except Exception as e:
                 logger.error(f"Liveness check failed for {source_name}: {e}")
 
-    def _process_city(self, city_key: str, city_config: dict, only_source: str = None) -> List[Apartment]:
+    def _process_city(self, city_key: str, city_config: dict, only_source: str = None,
+                      catalog: bool = False) -> List[Apartment]:
         """Process a single city: fetch, convert, score, dedupe."""
         all_apartments = []
 
@@ -148,12 +149,13 @@ class ApartmentFinder:
         min_local = self.currency_service.convert_from_usd(min_usd, local_currency)
         max_local = self.currency_service.convert_from_usd(max_usd, local_currency)
 
+        bounds = city_config.get("catalog", {}) if catalog else {}
         criteria = SearchCriteria(
-            min_price_local=min_local,
+            min_price_local=bounds.get("min_price_local", min_local),
             max_price_local=max_local,
             min_sqft=search["size"]["min_sqft"],
             min_bedrooms=search["size"]["bedrooms"]["min"],
-            max_bedrooms=search["size"]["bedrooms"]["max"],
+            max_bedrooms=bounds.get("max_bedrooms", search["size"]["bedrooms"]["max"]),
             must_have_amenities=search.get("must_have", []),
         )
 

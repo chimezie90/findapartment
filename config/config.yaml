@@ -79,6 +79,10 @@ cities:
   copenhagen:
     display_name: "Copenhagen"
     currency: DKK
+    # Keep a wider catalog for the web app. Digest criteria stay above.
+    catalog:
+      min_price_local: 1
+      max_bedrooms: 8
     sources:
       - balder
       - lejebolig

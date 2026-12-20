@@ -83,7 +83,7 @@ class BalderAdapter(BaseAdapter):
         result = self._query({
             "filter": [" AND ".join(filter_clauses)],
             "attributesToHighlight": [],
-            "limit": 100,
+            "limit": 1000,
             "offset": 0,
             "sort": ["acquisition_date:asc"],
         })

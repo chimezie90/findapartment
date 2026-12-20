@@ -107,6 +107,7 @@
             .filter-grid { grid-template-columns: 1fr 1fr; }
         }
     </style>
+    <link rel="stylesheet" href="/static/finder.css">
 </head>
 <body>
     <header>
@@ -126,6 +127,16 @@
             <button type="button" class="active" data-type="buy" aria-pressed="true">Buy</button>
             <button type="button" data-type="lease" aria-pressed="false">Lease</button>
         </div>
+
+        <form id="finder">
+            <label for="requestText">What are you looking for?</label>
+            <section>
+                <input id="requestText" autocomplete="off" maxlength="400" required aria-describedby="finderReply">
+                <button>Apply</button>
+            </section>
+            <output id="finderReply" aria-live="polite"></output>
+            <div></div>
+        </form>
 
         <details class="controls" id="filters" open>
             <summary>Filters</summary>
@@ -218,6 +229,7 @@
         <button type="button" class="load-more" id="loadMore" hidden>Load more</button>
     </div>
 
+    <script src="/static/finder.js"></script>
     <script>
         const PAGE_SIZE = 60;
         const state = { type: 'buy', offset: 0, total: 0, requestId: 0 };
@@ -261,6 +273,7 @@
                 if (value) params.set(param, value);
             }
             if ($('showUnavailable').checked) params.set('show_unavailable', '1');
+            finder.query(params);
             return params.toString();
         }
 
@@ -290,6 +303,7 @@
                 <div class="car-body">
                     <div class="car-title">${tags}${escapeHtml(title)}</div>
                     ${car.variant ? `<div class="car-variant">${escapeHtml(car.variant)}</div>` : ''}
+                    <div class="why">${escapeHtml(finder.reason(car.make, car.model, car.variant, car.location, car.fuel, car.gearbox, car.seller_type, car.lease_kind))}</div>
                     <div class="car-spec">${escapeHtml(spec)}</div>
                     <div class="car-price">${price}</div>
                     ${lease ? `<div class="car-lease">${escapeHtml(lease)}</div>` : ''}
@@ -396,6 +410,7 @@
 
         document.querySelectorAll('.type-toggle button').forEach(btn => {
             btn.addEventListener('click', () => {
+                if (state.type === btn.dataset.type) return;
                 state.type = btn.dataset.type;
                 document.querySelectorAll('.type-toggle button').forEach(b => {
                     b.classList.toggle('active', b === btn);
@@ -404,6 +419,7 @@
                 // Prices mean different things per tab (total vs per month)
                 $('maxPrice').value = '';
                 applyTypeVisibility();
+                finder.restore(state.type);
                 loadCars(false);
             });
         });
@@ -453,6 +469,7 @@
             }
         });
 
+        const finder = mountFinder(state.type, () => loadCars(false));
         loadCars(false);
     </script>
 </body>

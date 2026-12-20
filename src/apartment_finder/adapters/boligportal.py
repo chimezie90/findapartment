@@ -1,5 +1,6 @@
 """Boligportal adapter for Copenhagen apartment listings."""
 
+import hashlib
 import logging
 import re
 import time
@@ -171,7 +172,7 @@ class BoligportalAdapter(BaseAdapter):
 
             # Generate unique ID
             id_match = re.search(r"/(\d+)/?", url)
-            listing_id = id_match.group(1) if id_match else str(hash(url))[-8:]
+            listing_id = id_match.group(1) if id_match else hashlib.sha256(url.encode()).hexdigest()[:16]
 
             return Apartment(
                 source_id=f"boligportal_{listing_id}",

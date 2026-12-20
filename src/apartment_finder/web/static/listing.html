@@ -158,36 +158,6 @@
             border-radius: 50%;
         }
 
-        /* Scores */
-        .scores-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-            gap: 15px;
-        }
-
-        .score-item {
-            text-align: center;
-            padding: 15px;
-            background: #f8f9fa;
-            border-radius: 8px;
-        }
-
-        .score-value {
-            font-size: 2rem;
-            font-weight: 700;
-            color: #2c3e50;
-        }
-
-        .score-label {
-            font-size: 0.85rem;
-            color: #666;
-            margin-top: 5px;
-        }
-
-        .score-good { color: #27ae60; }
-        .score-ok { color: #f39c12; }
-        .score-bad { color: #e74c3c; }
-
         /* Nearby places */
         .places-list {
             list-style: none;
@@ -714,10 +684,6 @@
                 flex-direction: column;
             }
 
-            .scores-grid {
-                grid-template-columns: repeat(2, 1fr);
-            }
-
             .gallery-main {
                 height: 280px;
             }
@@ -797,7 +763,7 @@
         </div>
 
         <div class="card">
-            <h2>Location & Walkability</h2>
+            <h2>Approximate location</h2>
             <div id="detailMap"></div>
             <div class="map-legend" id="mapLegend">
                 <div class="legend-item"><div class="legend-dot" style="background:#e74c3c"></div> Restaurants</div>
@@ -806,20 +772,6 @@
                 <div class="legend-item"><div class="legend-dot" style="background:#1abc9c"></div> Pilates</div>
                 <div class="legend-item"><div class="legend-dot" style="background:#e67e22"></div> Basketball</div>
                 <div class="legend-item"><div class="legend-dot" style="background:#27ae60"></div> Grocery</div>
-            </div>
-            <div class="scores-grid" id="scoresGrid">
-                <div class="score-item">
-                    <div class="score-value" id="walkScore">--</div>
-                    <div class="score-label">Walk Score</div>
-                </div>
-                <div class="score-item">
-                    <div class="score-value" id="transitScore">--</div>
-                    <div class="score-label">Transit Score</div>
-                </div>
-                <div class="score-item">
-                    <div class="score-value" id="bikeScore">--</div>
-                    <div class="score-label">Bike Score</div>
-                </div>
             </div>
         </div>
 
@@ -915,7 +867,7 @@
         </div>
     </div>
 
-    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script defer src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <script>
         let listing = null;
         let map = null;
@@ -934,24 +886,18 @@
             grocery: '#27ae60'
         };
 
-        // City centers for fallback
-        const cityCenters = {
-            'New York City': { lat: 40.7128, lng: -74.0060 },
-            'New York': { lat: 40.7128, lng: -74.0060 },
-            'Los Angeles': { lat: 34.0522, lng: -118.2437 },
-            'Dubai': { lat: 25.2048, lng: 55.2708 },
-            'Lisbon': { lat: 38.7223, lng: -9.1393 },
-            'Copenhagen': { lat: 55.6761, lng: 12.5683 },
-            'Berlin': { lat: 52.5200, lng: 13.4050 },
-            'Bali': { lat: -8.4095, lng: 115.1889 }
-        };
-
         async function loadListing() {
             try {
                 const response = await fetch(`/api/listing/${encodeURIComponent(listingId)}`);
                 if (!response.ok) throw new Error('Listing not found');
                 listing = await response.json();
                 renderListing();
+                loadComments();
+                loadRatings();
+                loadGalleryImages();
+                loadDescription();
+                loadScore();
+                renderCitySuitability();
 
                 // If no coords, try geocoding from neighborhood/title hints
                 if (!listing.latitude || !listing.longitude) {
@@ -965,18 +911,21 @@
                             }
                         }
                     } catch (geoErr) {
-                        console.warn('Geocoding failed, using city center fallback:', geoErr);
+                        console.warn('Geocoding failed:', geoErr);
                     }
                 }
 
-                initMap();
-                loadNearbyPlaces();
-                loadComments();
-                loadRatings();
-                loadGalleryImages();
-                loadDescription();
-                loadScore();
-                renderCitySuitability();
+                if (!window.L && document.readyState !== 'complete') {
+                    await new Promise(resolve => window.addEventListener('load', resolve, {once: true}));
+                }
+                if (getCoords() && window.L) {
+                    initMap();
+                    loadNearbyPlaces();
+                } else {
+                    document.getElementById('detailMap').textContent = 'Map unavailable for this listing.';
+                    document.getElementById('mapLegend').style.display = 'none';
+                    document.querySelectorAll('.places-list').forEach(list => list.closest('.card').hidden = true);
+                }
             } catch (error) {
                 document.getElementById('listingCard').innerHTML = `
                     <div class="loading">Error: ${error.message}</div>
@@ -1339,13 +1288,6 @@
             if (listing.latitude && listing.longitude) {
                 return { lat: listing.latitude, lng: listing.longitude };
             }
-            // Fallback to city center
-            for (const [city, coords] of Object.entries(cityCenters)) {
-                if (listing.city && listing.city.includes(city)) {
-                    return coords;
-                }
-            }
-            return cityCenters['New York City'];
         }
 
         function initMap() {
@@ -1366,54 +1308,6 @@
                 .bindPopup(`<strong>This Listing</strong><br>${escapeHtml(listing.title || 'Apartment')}`)
                 .addTo(map);
 
-            // Estimate walkability based on location
-            estimateScores(coords);
-        }
-
-        function estimateScores(coords) {
-            // Simulate walkability scores based on city
-            // In a real app, you'd call Walk Score API
-            let walkScore, transitScore, bikeScore;
-
-            if (listing.city?.includes('New York')) {
-                walkScore = 85 + Math.floor(Math.random() * 15);
-                transitScore = 90 + Math.floor(Math.random() * 10);
-                bikeScore = 70 + Math.floor(Math.random() * 20);
-            } else if (listing.city?.includes('Los Angeles')) {
-                walkScore = 50 + Math.floor(Math.random() * 30);
-                transitScore = 40 + Math.floor(Math.random() * 30);
-                bikeScore = 55 + Math.floor(Math.random() * 25);
-            } else if (listing.city?.includes('Dubai')) {
-                walkScore = 40 + Math.floor(Math.random() * 30);
-                transitScore = 50 + Math.floor(Math.random() * 30);
-                bikeScore = 30 + Math.floor(Math.random() * 20);
-            } else if (listing.city?.includes('Copenhagen')) {
-                walkScore = 80 + Math.floor(Math.random() * 15);
-                transitScore = 85 + Math.floor(Math.random() * 10);
-                bikeScore = 95 + Math.floor(Math.random() * 5);  // Copenhagen is famous for biking
-            } else if (listing.city?.includes('Lisbon')) {
-                walkScore = 75 + Math.floor(Math.random() * 15);
-                transitScore = 70 + Math.floor(Math.random() * 20);
-                bikeScore = 50 + Math.floor(Math.random() * 20);
-            } else if (listing.city?.includes('Bali')) {
-                walkScore = 30 + Math.floor(Math.random() * 20);  // Scooter-dependent
-                transitScore = 20 + Math.floor(Math.random() * 20);
-                bikeScore = 40 + Math.floor(Math.random() * 20);
-            } else {
-                walkScore = 60 + Math.floor(Math.random() * 30);
-                transitScore = 55 + Math.floor(Math.random() * 30);
-                bikeScore = 50 + Math.floor(Math.random() * 30);
-            }
-
-            setScore('walkScore', walkScore);
-            setScore('transitScore', transitScore);
-            setScore('bikeScore', bikeScore);
-        }
-
-        function setScore(id, score) {
-            const el = document.getElementById(id);
-            el.textContent = score;
-            el.className = 'score-value ' + (score >= 70 ? 'score-good' : score >= 50 ? 'score-ok' : 'score-bad');
         }
 
         async function loadNearbyPlaces() {
